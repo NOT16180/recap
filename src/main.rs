@@ -5,12 +5,117 @@ use rusqlite::{Connection, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
-
-mod shell_integration;
+use std::io::{BufRead, BufReader, Write};
 
 const EDITORS: &[&str] = &["nvim", "vim", "nano", "hx", "helix", "emacs", "vi"];
 const VIEWERS: &[&str] = &["cat", "bat", "less", "more", "head", "tail", "fzf"];
+
+const HOOKS_ZSH_CONTENT: &str = r#"
+__recap_preexec() {
+    __RECAP_CMD="$1"
+    __RECAP_START=$(date +%s%3N)
+    __RECAP_PWD="$PWD"
+}
+
+__recap_precmd() {
+    local exit_code=$?
+    if [[ -n "$__RECAP_CMD" ]]; then
+        local end=$(date +%s%3N)
+        local duration=$(( end - __RECAP_START ))
+        printf '%s\t%s\t%s\t%d\t%d\n' \
+            "$__RECAP_START" \
+            "$__RECAP_PWD" \
+            "$__RECAP_CMD" \
+            "$exit_code" \
+            "$duration" \
+            >> "${XDG_DATA_HOME:-$HOME/.local/share}/recap/events.tsv"
+        unset __RECAP_CMD
+    fi
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec __recap_preexec
+add-zsh-hook precmd __recap_precmd
+"#;
+
+fn should_filter_command(cmd: &str) -> bool {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+
+    if let Some(first_word) = words.first() {
+        if matches!(
+            *first_word,
+            "passwd" | "ssh-add" | "gpg" | "kinit" | "vault"
+        ) {
+            return true;
+        }
+    }
+
+    let lower_cmd = cmd.to_lowercase();
+    if lower_cmd.contains("--password")
+        || lower_cmd.contains("--token")
+        || lower_cmd.contains("--secret-key")
+        || lower_cmd.contains("--aws-secret")
+    {
+        return true;
+    }
+
+    if lower_cmd.contains("git remote set-url")
+        && lower_cmd.contains("http://")
+        && lower_cmd.contains("@")
+    {
+        return true;
+    }
+
+    false
+}
+
+fn sanitize_command(cmd: &str) -> String {
+    let mut sanitized = cmd.to_string();
+
+    let patterns = [
+        (r"--password[= ]\S+", "--password=***"),
+        (r"--token[= ]\S+", "--token=***"),
+        (r"--secret-key[= ]\S+", "--secret-key=***"),
+    ];
+
+    for (pattern, replacement) in patterns {
+        if let Ok(regex) = regex::Regex::new(pattern) {
+            sanitized = regex.replace_all(&sanitized, replacement).to_string();
+        }
+    }
+
+    sanitized
+}
+
+fn write_to_tsv(
+    cmd: &str,
+    pwd: &str,
+    exit_code: i32,
+    duration: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if should_filter_command(cmd) {
+        return Ok(());
+    }
+
+    let events_dir = recap_dir();
+    let tsv_path = events_dir.join("events.tsv");
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(tsv_path)?;
+
+    let timestamp = chrono::Local::now().timestamp_millis();
+    let safe_cmd = sanitize_command(cmd);
+
+    writeln!(
+        &mut file,
+        "{}\t{}\t{}\t{}\t{}",
+        timestamp, pwd, safe_cmd, exit_code, duration
+    )?;
+
+    Ok(())
+}
 
 #[derive(Debug)]
 struct Event {
@@ -57,10 +162,7 @@ fn flush_events(
         return Ok(0);
     }
 
-    let file = File::open(&tsv_path).map_err(|e| {
-        eprintln!("Warning: Could not open TSV file: {}", e);
-        e
-    })?;
+    let file = File::open(&tsv_path)?;
     let reader = BufReader::new(file);
 
     let mut stmt = conn.prepare(
@@ -71,31 +173,25 @@ fn flush_events(
     let mut count = 0;
     let tx = conn.unchecked_transaction()?;
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| {
-            eprintln!("Warning: Error reading TSV line: {}", e);
-            e
-        })?;
-
+    for line in reader.lines().flatten() {
         let parts: Vec<&str> = line.splitn(5, '\t').collect();
         if parts.len() == 5 {
             let ts: i64 = parts[0].parse().unwrap_or(0);
             let exit: i32 = parts[3].parse().unwrap_or(0);
             let dur: i64 = parts[4].parse().unwrap_or(0);
+            let sanitized_cmd = sanitize_command(parts[2]);
 
-            if let Err(e) = stmt.execute(rusqlite::params![ts, parts[1], parts[2], exit, dur]) {
-                eprintln!("Warning: Failed to insert event: {}", e);
-                continue;
+            if stmt
+                .execute(rusqlite::params![ts, parts[1], sanitized_cmd, exit, dur])
+                .is_ok()
+            {
+                count += 1;
             }
-            count += 1;
         }
     }
 
     tx.commit()?;
-
-    if let Err(e) = fs::write(&tsv_path, "") {
-        eprintln!("Warning: Could not clear TSV file: {}", e);
-    }
+    fs::write(&tsv_path, "").ok();
     Ok(count)
 }
 
@@ -509,8 +605,8 @@ fn print_stats(events: &[Event]) {
     let mut by_hour: HashMap<u32, usize> = HashMap::new();
     for e in events {
         let h = chrono::DateTime::from_timestamp_millis(e.ts)
-            .map(|dt| dt.with_timezone(&chrono::Local))
-            .unwrap_or_else(|| chrono::Local::now())
+            .unwrap()
+            .with_timezone(&chrono::Local)
             .hour();
         *by_hour.entry(h).or_insert(0) += 1;
     }
@@ -542,135 +638,6 @@ fn print_stats(events: &[Event]) {
     println!();
 }
 
-fn load_events_by_date_range(conn: &Connection, start_ts: i64, end_ts: i64) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE ts >= ?1 AND ts <= ?2
-         ORDER BY ts ASC",
-    )?;
-
-    let events = stmt
-        .query_map([start_ts, end_ts], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn load_events_by_duration(
-    conn: &Connection,
-    min_duration: i64,
-    max_duration: i64,
-) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE duration >= ?1 AND duration <= ?2
-         ORDER BY ts DESC",
-    )?;
-
-    let events = stmt
-        .query_map([min_duration, max_duration], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn load_events_by_type(
-    conn: &Connection,
-    cmd_type: &str,
-    aliases: &HashMap<String, String>,
-) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         ORDER BY ts DESC",
-    )?;
-
-    let events: Vec<Event> = stmt
-        .query_map([], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    // Filter by command type
-    let filtered: Vec<Event> = events
-        .into_iter()
-        .filter(|e| classify(&e.cmd, aliases) == cmd_type)
-        .collect();
-
-    Ok(filtered)
-}
-
-fn calculate_project_stats(events: &[Event]) -> HashMap<String, (i64, usize)> {
-    let mut stats: HashMap<String, (i64, usize)> = HashMap::new();
-
-    for e in events {
-        let project = find_project_root(&e.pwd)
-            .map(|r| {
-                std::path::Path::new(&r)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string()
-            })
-            .unwrap_or_else(|| "other".to_string());
-
-        let entry = stats.entry(project).or_insert((0, 0));
-        entry.0 += e.duration;
-        entry.1 += 1;
-    }
-
-    stats
-}
-
-fn calculate_daily_average(events: &[Event]) -> i64 {
-    if events.is_empty() {
-        return 0;
-    }
-
-    let mut by_day: HashMap<i32, i64> = HashMap::new();
-    for e in events {
-        let day = chrono::DateTime::from_timestamp_millis(e.ts)
-            .map(|dt| dt.with_timezone(&chrono::Local))
-            .unwrap_or_else(|| chrono::Local::now())
-            .date_naive()
-            .num_days_from_ce();
-        *by_day.entry(day).or_insert(0) += e.duration;
-    }
-
-    let total_duration: i64 = events.iter().map(|e| e.duration).sum();
-    let days = by_day.len() as i64;
-
-    if days > 0 {
-        total_duration / days
-    } else {
-        0
-    }
-}
-
 fn print_help() {
     println!("Usage: recap [options]");
     println!();
@@ -682,11 +649,26 @@ fn print_help() {
     println!("  --search <query>  Search command history");
     println!("  --project <name>  Filter by project");
     println!("  --import          Import from ~/.zsh_history");
-    println!("  --import-tsv      Manually import from events.tsv");
-    println!("  --tsv-write       Write command to TSV (for shell integration)");
-    println!("  --install-shell   Install shell integration");
-    println!("  --shell-integration View integration code");
+    println!("  --install         Auto-setup shell integration");
     println!("  --help            Show this help");
+}
+
+fn is_database_empty(conn: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+    Ok(count == 0)
+}
+
+fn print_first_run_message() {
+    println!("  Welcome to recap!");
+    println!();
+    println!("  To get started, run:");
+    println!("    recap --install");
+    println!();
+    println!("  Then import your existing shell history:");
+    println!("    recap --import");
+    println!();
+    println!("  recap will silently record your terminal activity.");
+    println!("  Run \"recap\" tomorrow morning to see your first summary.");
 }
 
 fn load_aliases() -> HashMap<String, String> {
@@ -793,13 +775,47 @@ fn find_project_root(pwd: &str) -> Option<String> {
     }
 }
 
+fn install_shell_integration_auto() -> Result<(), Box<dyn std::error::Error>> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+
+    if !shell.contains("zsh") {
+        println!("Only zsh is supported for now.");
+        return Ok(());
+    }
+
+    let config_dir = dirs::config_dir().unwrap().join("recap");
+    fs::create_dir_all(&config_dir)?;
+
+    let hooks_path = config_dir.join("hooks.zsh");
+    fs::write(&hooks_path, HOOKS_ZSH_CONTENT)?;
+    println!("✓ Hooks copied to {}", hooks_path.display());
+
+    let zshrc_path = dirs::home_dir().unwrap().join(".zshrc");
+    if !zshrc_path.exists() {
+        fs::write(&zshrc_path, "")?;
+    }
+
+    let existing_content = fs::read_to_string(&zshrc_path)?;
+    let source_line = "source ~/.config/recap/hooks.zsh";
+
+    if existing_content.contains(source_line) {
+        println!("✓ Already present in ~/.zshrc");
+    } else {
+        let mut file = fs::OpenOptions::new().append(true).open(&zshrc_path)?;
+        writeln!(&mut file, "\n{}", source_line)?;
+        println!("✓ Added to ~/.zshrc");
+        println!("→ Run: source ~/.zshrc");
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = recap_dir();
     let conn = init_db(&dir)?;
-    // Auto-import TSV data on each run
     let imported = flush_events(&conn, &dir)?;
     if imported > 0 {
-        eprintln!("✓ {} commands imported from events.tsv", imported);
+        eprintln!("✓ {} new commands recorded", imported);
     }
 
     let args: Vec<String> = std::env::args().collect();
@@ -813,19 +829,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let n = import_zsh_history(&conn)?;
             println!("✓ {} commands imported from ~/.zsh_history", n);
         }
-        Some("--import-tsv") => {
-            let n = flush_events(&conn, &dir)?;
-            println!("✓ {} commands imported from events.tsv", n);
-        }
         Some("--tsv-write") => {
-            if args.len() >= 5 {
+            if args.len() >= 6 {
                 let cmd = &args[2];
                 let pwd = &args[3];
                 let exit_code: i32 = args[4].parse().unwrap_or(0);
                 let duration: i64 = args[5].parse().unwrap_or(0);
-                if let Err(e) =
-                    crate::shell_integration::write_to_tsv(cmd, pwd, exit_code, duration)
-                {
+                if let Err(e) = write_to_tsv(cmd, pwd, exit_code, duration) {
                     eprintln!("Error writing to TSV: {}", e);
                 }
             }
@@ -859,31 +869,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Usage: recap --project <name>");
             }
         }
-        Some("--install-shell") => {
-            if let Some(shell) = args.get(2) {
-                if let Err(e) = crate::shell_integration::install_shell_integration(shell) {
-                    eprintln!("Error installing shell integration: {}", e);
-                }
-            } else {
-                println!("Usage: recap --install-shell <bash|zsh|fish>");
-            }
-        }
-        Some("--shell-integration") => {
-            if let Some(shell) = args.get(2) {
-                match crate::shell_integration::generate_shell_integration(shell) {
-                    Ok(code) => println!("{}", code),
-                    Err(e) => eprintln!("Error generating shell integration: {}", e),
-                }
-            } else {
-                println!("Usage: recap --shell-integration <bash|zsh|fish>");
-            }
+        Some("--install") => {
+            install_shell_integration_auto()?;
         }
         Some("--help") | Some("-h") => {
             print_help();
         }
         _ => {
-            let events = load_yesterday(&conn)?;
-            print_recap(&events);
+            if is_database_empty(&conn)? {
+                print_first_run_message();
+            } else {
+                let events = load_yesterday(&conn)?;
+                print_recap(&events);
+            }
         }
     }
 
