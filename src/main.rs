@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::OnceLock;
 
 const EDITORS: &[&str] = &["nvim", "vim", "nano", "hx", "helix", "emacs", "vi"];
 const VIEWERS: &[&str] = &["cat", "bat", "less", "more", "head", "tail", "fzf"];
@@ -38,31 +39,110 @@ add-zsh-hook preexec __recap_preexec
 add-zsh-hook precmd __recap_precmd
 "#;
 
+const HOOKS_BASH_CONTENT: &str = r#"
+__recap_preexec() {
+    if [[ "$BASH_COMMAND" == __recap_precmd* ]]; then
+        return
+    fi
+    __RECAP_CMD="$BASH_COMMAND"
+    __RECAP_START=$(date +%s%3N)
+    __RECAP_PWD="$PWD"
+}
+
+__recap_precmd() {
+    local exit_code=$?
+    if [[ -n "${__RECAP_CMD:-}" ]]; then
+        local end
+        end=$(date +%s%3N)
+        local duration=$(( end - __RECAP_START ))
+        printf '%s\t%s\t%s\t%d\t%d\n' \
+            "$__RECAP_START" \
+            "$__RECAP_PWD" \
+            "$__RECAP_CMD" \
+            "$exit_code" \
+            "$duration" \
+            >> "${XDG_DATA_HOME:-$HOME/.local/share}/recap/events.tsv"
+        unset __RECAP_CMD
+    fi
+}
+
+trap '__recap_preexec' DEBUG
+PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__recap_precmd"
+"#;
+
+const HOOKS_FISH_CONTENT: &str = r#"
+function __recap_preexec --on-event fish_preexec
+    set -g __recap_cmd $argv[1]
+    set -g __recap_start (date +%s%3N)
+    set -g __recap_pwd $PWD
+end
+
+function __recap_postexec --on-event fish_postexec
+    set -l exit_code $status
+    if set -q __recap_cmd
+        set -l end_time (date +%s%3N)
+        set -l duration (math $end_time - $__recap_start)
+        set -l data_home (set -q XDG_DATA_HOME; and echo $XDG_DATA_HOME; or echo "$HOME/.local/share")
+        printf "%s\t%s\t%s\t%d\t%d\n" \
+            $__recap_start \
+            $__recap_pwd \
+            $__recap_cmd \
+            $exit_code \
+            $duration \
+            >> "$data_home/recap/events.tsv"
+        set -e __recap_cmd
+    end
+end
+"#;
+
+// Regex patterns compiled once for the lifetime of the process.
+type SanitizePatterns = Vec<(regex::Regex, &'static str)>;
+static SANITIZE_PATTERNS: OnceLock<SanitizePatterns> = OnceLock::new();
+
+fn sanitize_patterns() -> &'static SanitizePatterns {
+    SANITIZE_PATTERNS.get_or_init(|| {
+        [
+            (r"--password[= ]\S+", "--password=***"),
+            (r"--token[= ]\S+", "--token=***"),
+            (r"--secret-key[= ]\S+", "--secret-key=***"),
+            (r"--aws-secret[= ]\S+", "--aws-secret=***"),
+            // curl -u user:pass  /  curl --user user:pass
+            (r"(-u|--user)[= ]\S+:\S+", "$1=***:***"),
+            // wget --password=xxx
+            (r"(wget\s.*?)--password[= ]\S+", "$1--password=***"),
+        ]
+        .iter()
+        .filter_map(|(pat, rep)| regex::Regex::new(pat).ok().map(|r| (r, *rep)))
+        .collect()
+    })
+}
+
 fn should_filter_command(cmd: &str) -> bool {
     let words: Vec<&str> = cmd.split_whitespace().collect();
 
-    if let Some(first_word) = words.first() {
-        if matches!(
-            *first_word,
-            "passwd" | "ssh-add" | "gpg" | "kinit" | "vault"
-        ) {
+    if let Some(first) = words.first() {
+        if matches!(*first, "passwd" | "ssh-add" | "gpg" | "kinit" | "vault") {
             return true;
         }
     }
 
-    let lower_cmd = cmd.to_lowercase();
-    if lower_cmd.contains("--password")
-        || lower_cmd.contains("--token")
-        || lower_cmd.contains("--secret-key")
-        || lower_cmd.contains("--aws-secret")
-    {
+    // Inline env-var assignment with a sensitive name: TOKEN=xxx cargo run
+    // Matches: SECRET_KEY=… API_KEY=… GITHUB_TOKEN=… AWS_SECRET_ACCESS_KEY=… etc.
+    static INLINE_ENV: OnceLock<regex::Regex> = OnceLock::new();
+    let inline_env = INLINE_ENV.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^[A-Z][A-Z0-9_]*(SECRET|TOKEN|KEY|PASS(WORD)?|PWD|API)[A-Z0-9_]*=\S+",
+        )
+        .unwrap()
+    });
+    if inline_env.is_match(cmd) {
         return true;
     }
 
-    if lower_cmd.contains("git remote set-url")
-        && lower_cmd.contains("http://")
-        && lower_cmd.contains("@")
-    {
+    let lower = cmd.to_lowercase();
+
+    // git remote set-url with embedded credentials (http://user:pass@host)
+    if lower.contains("git remote set-url") && lower.contains("http") && lower.contains('@') {
         return true;
     }
 
@@ -70,52 +150,13 @@ fn should_filter_command(cmd: &str) -> bool {
 }
 
 fn sanitize_command(cmd: &str) -> String {
-    let mut sanitized = cmd.to_string();
-
-    let patterns = [
-        (r"--password[= ]\S+", "--password=***"),
-        (r"--token[= ]\S+", "--token=***"),
-        (r"--secret-key[= ]\S+", "--secret-key=***"),
-    ];
-
-    for (pattern, replacement) in patterns {
-        if let Ok(regex) = regex::Regex::new(pattern) {
-            sanitized = regex.replace_all(&sanitized, replacement).to_string();
-        }
+    let mut out = cmd.to_string();
+    for (re, rep) in sanitize_patterns() {
+        out = re.replace_all(&out, *rep).to_string();
     }
-
-    sanitized
+    out
 }
 
-fn write_to_tsv(
-    cmd: &str,
-    pwd: &str,
-    exit_code: i32,
-    duration: i64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if should_filter_command(cmd) {
-        return Ok(());
-    }
-
-    let events_dir = recap_dir();
-    let tsv_path = events_dir.join("events.tsv");
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(tsv_path)?;
-
-    let timestamp = chrono::Local::now().timestamp_millis();
-    let safe_cmd = sanitize_command(cmd);
-
-    writeln!(
-        &mut file,
-        "{}\t{}\t{}\t{}\t{}",
-        timestamp, pwd, safe_cmd, exit_code, duration
-    )?;
-
-    Ok(())
-}
 
 #[derive(Debug)]
 struct Event {
@@ -162,7 +203,12 @@ fn flush_events(
         return Ok(0);
     }
 
-    let file = File::open(&tsv_path)?;
+    // Rename before reading so any events written by the shell after this point
+    // land in a fresh events.tsv and are not lost when we remove the tmp file.
+    let tmp_path = dir.join("events.tsv.flushing");
+    fs::rename(&tsv_path, &tmp_path)?;
+
+    let file = File::open(&tmp_path)?;
     let reader = BufReader::new(file);
 
     let mut stmt = conn.prepare(
@@ -179,10 +225,9 @@ fn flush_events(
             let ts: i64 = parts[0].parse().unwrap_or(0);
             let exit: i32 = parts[3].parse().unwrap_or(0);
             let dur: i64 = parts[4].parse().unwrap_or(0);
-            let sanitized_cmd = sanitize_command(parts[2]);
-
+            let sanitized = sanitize_command(parts[2]);
             if stmt
-                .execute(rusqlite::params![ts, parts[1], sanitized_cmd, exit, dur])
+                .execute(rusqlite::params![ts, parts[1], sanitized, exit, dur])
                 .is_ok()
             {
                 count += 1;
@@ -191,8 +236,117 @@ fn flush_events(
     }
 
     tx.commit()?;
-    fs::write(&tsv_path, "").ok();
+    fs::remove_file(&tmp_path).ok();
     Ok(count)
+}
+
+// ── Core query ────────────────────────────────────────────────────────────────
+
+fn load_events(conn: &Connection, start_ms: i64, end_ms: i64) -> Result<Vec<Event>> {
+    let mut stmt = conn.prepare(
+        "SELECT ts, pwd, cmd, exit_code, duration FROM events
+         WHERE ts >= ?1 AND ts <= ?2
+         ORDER BY ts ASC",
+    )?;
+    let events = stmt
+        .query_map([start_ms, end_ms], |row| {
+            Ok(Event {
+                ts: row.get(0)?,
+                pwd: row.get(1)?,
+                cmd: row.get(2)?,
+                exit_code: row.get(3)?,
+                duration: row.get(4)?,
+            })
+        })?
+        .flatten()
+        .collect();
+    Ok(events)
+}
+
+fn day_bounds(date: chrono::NaiveDate) -> (i64, i64) {
+    let start = date
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .timestamp_millis();
+    let end = date
+        .and_hms_opt(23, 59, 59)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .timestamp_millis();
+    (start, end)
+}
+
+fn load_yesterday(conn: &Connection) -> Result<Vec<Event>> {
+    let yesterday = chrono::Local::now().date_naive().pred_opt().unwrap();
+    let (start, end) = day_bounds(yesterday);
+    load_events(conn, start, end)
+}
+
+fn load_today(conn: &Connection) -> Result<Vec<Event>> {
+    let (start, end) = day_bounds(chrono::Local::now().date_naive());
+    load_events(conn, start, end)
+}
+
+fn load_date(conn: &Connection, date: chrono::NaiveDate) -> Result<Vec<Event>> {
+    let (start, end) = day_bounds(date);
+    load_events(conn, start, end)
+}
+
+fn load_week_offset(conn: &Connection, weeks_ago: i64) -> Result<Vec<Event>> {
+    let now = chrono::Local::now();
+    let start = (now - chrono::Duration::days(weeks_ago * 7 + 6))
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .timestamp_millis();
+    let end = (now - chrono::Duration::days(weeks_ago * 7))
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .timestamp_millis();
+    load_events(conn, start, end)
+}
+
+fn load_project(conn: &Connection, project: &str) -> Result<Vec<Event>> {
+    // Pre-filter with LIKE for performance, then exact-match on the git project root name.
+    let mut stmt = conn.prepare(
+        "SELECT ts, pwd, cmd, exit_code, duration FROM events
+         WHERE pwd LIKE '%' || ?1 || '%'
+         ORDER BY ts DESC",
+    )?;
+    let project_lower = project.to_lowercase();
+    let candidates: Vec<Event> = stmt
+        .query_map([project], |row| {
+            Ok(Event {
+                ts: row.get(0)?,
+                pwd: row.get(1)?,
+                cmd: row.get(2)?,
+                exit_code: row.get(3)?,
+                duration: row.get(4)?,
+            })
+        })?
+        .flatten()
+        .collect();
+    let events = candidates
+        .into_iter()
+        .filter(|e| {
+            find_project_root(&e.pwd)
+                .and_then(|r| {
+                    std::path::Path::new(&r)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_lowercase() == project_lower)
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    Ok(events)
 }
 
 fn load_search(conn: &Connection, query: &str) -> Result<Vec<Event>> {
@@ -202,9 +356,8 @@ fn load_search(conn: &Connection, query: &str) -> Result<Vec<Event>> {
          ORDER BY ts DESC
          LIMIT 50",
     )?;
-
     let events = stmt
-        .query_map([query], |row: &rusqlite::Row| {
+        .query_map([query], |row| {
             Ok(Event {
                 ts: row.get(0)?,
                 pwd: row.get(1)?,
@@ -215,182 +368,27 @@ fn load_search(conn: &Connection, query: &str) -> Result<Vec<Event>> {
         })?
         .flatten()
         .collect();
-
     Ok(events)
 }
 
-fn load_yesterday(conn: &Connection) -> Result<Vec<Event>> {
-    let now = chrono::Local::now();
-    let yesterday = now.date_naive().pred_opt().unwrap();
-    let start = yesterday
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap()
-        .timestamp_millis();
-    let end = yesterday
-        .and_hms_opt(23, 59, 59)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap()
-        .timestamp_millis();
+// ── Display ───────────────────────────────────────────────────────────────────
 
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE ts >= ?1 AND ts <= ?2
-         ORDER BY ts ASC",
-    )?;
-
-    let events = stmt
-        .query_map([start, end], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
+fn extract_files(cmd: &str) -> Vec<String> {
+    let mut words = cmd.split_whitespace();
+    words.next(); // skip binary name
+    words
+        .filter(|s| !s.starts_with('-'))
+        .map(|s| s.to_string())
+        .collect()
 }
 
-fn load_today(conn: &Connection) -> Result<Vec<Event>> {
-    let now = chrono::Local::now();
-    let today = now.date_naive();
-    let start = today
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap()
-        .timestamp_millis();
-    let end = today
-        .and_hms_opt(23, 59, 59)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap()
-        .timestamp_millis();
-
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE ts >= ?1 AND ts <= ?2
-         ORDER BY ts ASC",
-    )?;
-
-    let events = stmt
-        .query_map([start, end], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn load_week(conn: &Connection) -> Result<Vec<Event>> {
-    let now = chrono::Local::now();
-    let week_ago = now - chrono::Duration::days(7);
-    let start = week_ago.timestamp_millis();
-    let end = now.timestamp_millis();
-
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE ts >= ?1 AND ts <= ?2
-         ORDER BY ts ASC",
-    )?;
-
-    let events = stmt
-        .query_map([start, end], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn load_week_offset(conn: &Connection, weeks_ago: i64) -> Result<Vec<Event>> {
-    let now = chrono::Local::now();
-    let week_start = (now - chrono::Duration::days(weeks_ago * 7 + 6))
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap();
-    let week_end = (now - chrono::Duration::days(weeks_ago * 7))
-        .date_naive()
-        .and_hms_opt(23, 59, 59)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .unwrap();
-    let start = week_start.timestamp_millis();
-    let end = week_end.timestamp_millis();
-
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE ts >= ?1 AND ts <= ?2
-         ORDER BY ts ASC",
-    )?;
-
-    let events = stmt
-        .query_map([start, end], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn load_project(conn: &Connection, project: &str) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
-        "SELECT ts, pwd, cmd, exit_code, duration FROM events
-         WHERE pwd LIKE '%' || ?1 || '%'
-         ORDER BY ts DESC",
-    )?;
-
-    let events = stmt
-        .query_map([project], |row: &rusqlite::Row| {
-            Ok(Event {
-                ts: row.get(0)?,
-                pwd: row.get(1)?,
-                cmd: row.get(2)?,
-                exit_code: row.get(3)?,
-                duration: row.get(4)?,
-            })
-        })?
-        .flatten()
-        .collect();
-
-    Ok(events)
-}
-
-fn extract_file(cmd: &str) -> Option<String> {
-    let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
-    if parts.len() == 2 && !parts[1].starts_with('-') {
-        Some(parts[1].to_string())
+fn fmt_duration(secs: i64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
     } else {
-        None
+        format!("{}s", secs)
     }
 }
 
@@ -399,7 +397,10 @@ fn compact(cmds: &[String]) -> String {
     for c in cmds {
         *counts.entry(c.as_str()).or_insert(0) += 1;
     }
-    let mut parts: Vec<String> = counts
+    let mut parts: Vec<(&str, usize)> = counts.into_iter().collect();
+    // Sort by frequency descending, then alphabetically within same count
+    parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    parts
         .iter()
         .map(|(cmd, n)| {
             if *n > 1 {
@@ -408,9 +409,8 @@ fn compact(cmds: &[String]) -> String {
                 cmd.to_string()
             }
         })
-        .collect();
-    parts.sort();
-    parts.join(" · ")
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn print_recap(events: &[Event]) {
@@ -428,8 +428,14 @@ fn print_recap(events: &[Event]) {
 
     let mut blocks: HashMap<(i64, &str), Vec<&Event>> = HashMap::new();
     for e in events {
-        let hour = e.ts / 3_600_000;
-        blocks.entry((hour, &e.pwd)).or_default().push(e);
+        let local_dt = chrono::DateTime::from_timestamp_millis(e.ts)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        // Use local date+hour as key to avoid UTC epoch hour boundaries splitting
+        // blocks incorrectly in non-UTC timezones.
+        let hour_key = local_dt.date_naive().num_days_from_ce() as i64 * 24
+            + local_dt.hour() as i64;
+        blocks.entry((hour_key, &e.pwd)).or_default().push(e);
     }
 
     let mut keys: Vec<(i64, &str)> = blocks.keys().cloned().collect();
@@ -453,16 +459,8 @@ fn print_recap(events: &[Event]) {
                 errors += 1;
             }
             match classify(&e.cmd, &aliases) {
-                "edit" => {
-                    if let Some(f) = extract_file(&e.cmd) {
-                        edited.push(f);
-                    }
-                }
-                "view" => {
-                    if let Some(f) = extract_file(&e.cmd) {
-                        viewed.push(f);
-                    }
-                }
+                "edit" => edited.extend(extract_files(&e.cmd)),
+                "view" => viewed.extend(extract_files(&e.cmd)),
                 _ => {
                     ran.push(e.cmd.split_whitespace().next().unwrap_or("").to_string());
                 }
@@ -479,10 +477,10 @@ fn print_recap(events: &[Event]) {
         });
         match &project {
             Some(name) => print!(
-                "  {:02}h  {}  {}  ({} sec)",
-                local_hour, name, short_pwd, duration
+                "  {:02}h  {}  {}  ({})",
+                local_hour, name, short_pwd, fmt_duration(duration)
             ),
-            None => print!("  {:02}h  {}  ({} sec)", local_hour, short_pwd, duration),
+            None => print!("  {:02}h  {}  ({})", local_hour, short_pwd, fmt_duration(duration)),
         }
         if errors > 0 {
             print!("  [{} error{}]", errors, if errors > 1 { "s" } else { "" });
@@ -525,13 +523,23 @@ fn print_search(events: &[Event], query: &str) {
     println!();
 }
 
-fn print_stats(events: &[Event]) {
+fn print_stats(events: &[Event], weeks_ago: i64) {
     if events.is_empty() {
-        println!("No activity recorded this week.");
+        let label = if weeks_ago == 0 {
+            "this week".to_string()
+        } else {
+            format!("{} week{} ago", weeks_ago, if weeks_ago == 1 { "" } else { "s" })
+        };
+        println!("No activity recorded {}.", label);
         return;
     }
 
-    println!("── recap stats ─────────────────────────────────\n");
+    let header_label = if weeks_ago == 0 {
+        "This week".to_string()
+    } else {
+        format!("{} week{} ago", weeks_ago, if weeks_ago == 1 { "" } else { "s" })
+    };
+    println!("── recap stats: {} ─────────────────────────────\n", header_label);
 
     let mut by_day: HashMap<i32, i64> = HashMap::new();
     for e in events {
@@ -543,11 +551,12 @@ fn print_stats(events: &[Event]) {
         *by_day.entry(day).or_insert(0) += e.duration;
     }
 
-    println!("  This week");
+    println!("  {}", header_label);
     let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let now = chrono::Local::now();
+    let offset = weeks_ago * 7;
     for i in (0..7).rev() {
-        let day = now - chrono::Duration::days(i);
+        let day = now - chrono::Duration::days(i + offset);
         let day_key = day.date_naive().num_days_from_ce();
         let secs = by_day.get(&day_key).cloned().unwrap_or(0) / 1000;
         let hours = secs / 3600;
@@ -555,7 +564,7 @@ fn print_stats(events: &[Event]) {
         let bar_len = (hours as usize * 2).min(12);
         let bar = format!("{}{}", "█".repeat(bar_len), "░".repeat(12 - bar_len));
         let label = days[day.weekday().num_days_from_monday() as usize];
-        let today = if i == 0 { "  ← today" } else { "" };
+        let today = if weeks_ago == 0 && i == 0 { "  ← today" } else { "" };
         println!("  {}  {}  {:01}h{:02}{}", label, bar, hours, mins, today);
     }
 
@@ -632,9 +641,84 @@ fn print_stats(events: &[Event]) {
                 .map(|(k, _)| k)
                 .unwrap_or_default()
         };
-        println!("  Errors this week:  {}  (mostly {})", errors, top_err);
+        println!("  Errors:  {}  (mostly {})", errors, top_err);
     }
 
+    println!();
+}
+
+fn print_timeline(events: &[Event]) {
+    if events.is_empty() {
+        println!("No activity recorded.");
+        return;
+    }
+
+    let date = chrono::DateTime::from_timestamp_millis(events[0].ts)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%B %d");
+    println!("── {} timeline ───────────────────────────────────────\n", date);
+
+    let first_hour = chrono::DateTime::from_timestamp_millis(events.first().unwrap().ts)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .hour();
+    let last_hour = chrono::DateTime::from_timestamp_millis(events.last().unwrap().ts)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .hour();
+
+    // Per-hour: (total active ms, ms per project)
+    let mut hours: HashMap<u32, (i64, HashMap<String, i64>)> = HashMap::new();
+    for e in events {
+        let h = chrono::DateTime::from_timestamp_millis(e.ts)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .hour();
+        let entry = hours.entry(h).or_insert((0, HashMap::new()));
+        entry.0 += e.duration;
+        let project = find_project_root(&e.pwd)
+            .map(|r| {
+                std::path::Path::new(&r)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .unwrap_or_else(|| {
+                std::path::Path::new(&e.pwd)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "other".to_string())
+            });
+        *entry.1.entry(project).or_insert(0) += e.duration;
+    }
+
+    const BAR_WIDTH: usize = 30; // 1 char = 2 min
+
+    for h in first_hour..=last_hour {
+        if let Some((active_ms, by_project)) = hours.get(&h) {
+            let active_secs = active_ms / 1000;
+            let mins = (active_secs / 60).min(60) as usize;
+            let filled = (mins * BAR_WIDTH / 60).min(BAR_WIDTH);
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled));
+
+            let top_project = by_project
+                .iter()
+                .max_by_key(|(_, v)| *v)
+                .map(|(k, _)| k.as_str())
+                .unwrap_or("other");
+            let total_mins = active_secs / 60;
+            let duration_str = if total_mins >= 60 {
+                format!("{}h{:02}", total_mins / 60, total_mins % 60)
+            } else {
+                format!("{}m", total_mins)
+            };
+            println!("  {:02}  {}  {} ({})", h, bar, top_project, duration_str);
+        } else {
+            println!("  {:02}  {}  idle", h, "░".repeat(BAR_WIDTH));
+        }
+    }
     println!();
 }
 
@@ -642,34 +726,24 @@ fn print_help() {
     println!("Usage: recap [options]");
     println!();
     println!("Options:");
-    println!("                      Show yesterday's activity (default)");
-    println!("  --today           Show today's activity");
-    println!("  --stats           Show this week's stats");
-    println!("  --week <n>        Show stats for n weeks ago");
-    println!("  --search <query>  Search command history");
-    println!("  --project <name>  Filter by project");
-    println!("  --import          Import from ~/.zsh_history");
-    println!("  --install         Auto-setup shell integration");
-    println!("  --help            Show this help");
+    println!("  (no args)              Show yesterday's activity (default)");
+    println!("  --yesterday            Show yesterday's activity");
+    println!("  --today                Show today's activity");
+    println!("  --date <YYYY-MM-DD>    Show activity for a specific date");
+    println!("  --timeline             Hour-by-hour timeline for yesterday");
+    println!("  --timeline --today     Hour-by-hour timeline for today");
+    println!("  --timeline --date X    Hour-by-hour timeline for a specific date");
+    println!("  --stats                Show this week's stats");
+    println!("  --week <n>             Show stats for n weeks ago");
+    println!("  --search <query>       Search command history");
+    println!("  --project <name>       Filter by project");
+    println!("  --prune <days>         Delete events older than N days (default: 90)");
+    println!("  --import               Import from ~/.zsh_history");
+    println!("  --install              Auto-setup shell integration (zsh, bash, fish)");
+    println!("  --help, -h             Show this help");
 }
 
-fn is_database_empty(conn: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
-    Ok(count == 0)
-}
-
-fn print_first_run_message() {
-    println!("  Welcome to recap!");
-    println!();
-    println!("  To get started, run:");
-    println!("    recap --install");
-    println!();
-    println!("  Then import your existing shell history:");
-    println!("    recap --import");
-    println!();
-    println!("  recap will silently record your terminal activity.");
-    println!("  Run \"recap\" tomorrow morning to see your first summary.");
-}
+// ── Aliases ───────────────────────────────────────────────────────────────────
 
 fn load_aliases() -> HashMap<String, String> {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -730,6 +804,84 @@ fn classify<'a>(cmd: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
     }
 }
 
+// ── Shell integration ─────────────────────────────────────────────────────────
+
+fn install_shell_integration_auto() -> Result<(), Box<dyn std::error::Error>> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+
+    if shell.contains("zsh") {
+        install_zsh()
+    } else if shell.contains("bash") {
+        install_bash()
+    } else if shell.contains("fish") {
+        install_fish()
+    } else {
+        println!("Shell not recognised: {}", shell);
+        println!("Supported shells: zsh, bash, fish");
+        Ok(())
+    }
+}
+
+fn install_zsh() -> Result<(), Box<dyn std::error::Error>> {
+    let config_dir = dirs::config_dir().unwrap().join("recap");
+    fs::create_dir_all(&config_dir)?;
+    let hooks_path = config_dir.join("hooks.zsh");
+    fs::write(&hooks_path, HOOKS_ZSH_CONTENT)?;
+    println!("✓ Hooks written to {}", hooks_path.display());
+
+    let zshrc = dirs::home_dir().unwrap().join(".zshrc");
+    if !zshrc.exists() {
+        fs::write(&zshrc, "")?;
+    }
+    let existing = fs::read_to_string(&zshrc)?;
+    let line = "source ~/.config/recap/hooks.zsh";
+    if existing.contains(line) {
+        println!("✓ Already present in ~/.zshrc");
+    } else {
+        let mut f = fs::OpenOptions::new().append(true).open(&zshrc)?;
+        writeln!(&mut f, "\n{}", line)?;
+        println!("✓ Added to ~/.zshrc");
+        println!("→ Run: source ~/.zshrc");
+    }
+    Ok(())
+}
+
+fn install_bash() -> Result<(), Box<dyn std::error::Error>> {
+    let config_dir = dirs::config_dir().unwrap().join("recap");
+    fs::create_dir_all(&config_dir)?;
+    let hooks_path = config_dir.join("hooks.bash");
+    fs::write(&hooks_path, HOOKS_BASH_CONTENT)?;
+    println!("✓ Hooks written to {}", hooks_path.display());
+
+    let bashrc = dirs::home_dir().unwrap().join(".bashrc");
+    if !bashrc.exists() {
+        fs::write(&bashrc, "")?;
+    }
+    let existing = fs::read_to_string(&bashrc)?;
+    let line = "source ~/.config/recap/hooks.bash";
+    if existing.contains(line) {
+        println!("✓ Already present in ~/.bashrc");
+    } else {
+        let mut f = fs::OpenOptions::new().append(true).open(&bashrc)?;
+        writeln!(&mut f, "\n{}", line)?;
+        println!("✓ Added to ~/.bashrc");
+        println!("→ Run: source ~/.bashrc");
+    }
+    Ok(())
+}
+
+fn install_fish() -> Result<(), Box<dyn std::error::Error>> {
+    let fish_conf_d = dirs::config_dir().unwrap().join("fish/conf.d");
+    fs::create_dir_all(&fish_conf_d)?;
+    let hooks_path = fish_conf_d.join("recap.fish");
+    fs::write(&hooks_path, HOOKS_FISH_CONTENT)?;
+    println!("✓ Hooks written to {}", hooks_path.display());
+    println!("→ Restart fish or run: source {}", hooks_path.display());
+    Ok(())
+}
+
+// ── Import / prune ────────────────────────────────────────────────────────────
+
 fn import_zsh_history(conn: &Connection) -> Result<usize> {
     let home = std::env::var("HOME").unwrap_or_default();
     let path = std::path::Path::new(&home).join(".zsh_history");
@@ -754,8 +906,8 @@ fn import_zsh_history(conn: &Connection) -> Result<usize> {
                 let meta: Vec<&str> = parts[0].splitn(2, ':').collect();
                 let ts: i64 = meta[0].trim().parse::<i64>().unwrap_or(0) * 1000;
                 let cmd = parts[1].trim();
-                if ts > 0 && !cmd.is_empty() {
-                    stmt.execute(rusqlite::params![ts, home.as_str(), cmd, 0, 0])?;
+                if ts > 0 && !cmd.is_empty() && !should_filter_command(cmd) {
+                    stmt.execute(rusqlite::params![ts, home.as_str(), sanitize_command(cmd), 0, 0])?;
                     count += 1;
                 }
             }
@@ -764,6 +916,124 @@ fn import_zsh_history(conn: &Connection) -> Result<usize> {
 
     Ok(count)
 }
+
+fn import_bash_history(conn: &Connection) -> Result<usize> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = std::path::Path::new(&home).join(".bash_history");
+    if !path.exists() {
+        println!("No ~/.bash_history found.");
+        return Ok(0);
+    }
+
+    let file = File::open(&path).unwrap();
+    let reader = BufReader::new(file);
+
+    let mut stmt = conn.prepare(
+        "INSERT OR IGNORE INTO events (ts, pwd, cmd, exit_code, duration)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+
+    let mut count = 0;
+    // Bash history may have optional `#<timestamp>` lines before each command
+    // (set via HISTTIMEFORMAT). If absent, ts stays 0 for that entry.
+    let mut pending_ts: i64 = 0;
+
+    for line in reader.lines().flatten() {
+        if let Some(ts_str) = line.strip_prefix('#') {
+            if let Ok(ts) = ts_str.trim().parse::<i64>() {
+                pending_ts = ts * 1000;
+                continue;
+            }
+        }
+        let cmd = line.trim();
+        if !cmd.is_empty() && !should_filter_command(cmd) {
+            stmt.execute(rusqlite::params![pending_ts, home.as_str(), sanitize_command(cmd), 0, 0])?;
+            count += 1;
+        }
+        pending_ts = 0;
+    }
+
+    Ok(count)
+}
+
+fn import_fish_history(conn: &Connection) -> Result<usize> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Fish stores history at ~/.local/share/fish/fish_history (XDG_DATA_HOME/fish/fish_history)
+    let path = dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("{}/.local/share", home)))
+        .join("fish/fish_history");
+
+    if !path.exists() {
+        println!("No fish history found at {}.", path.display());
+        return Ok(0);
+    }
+
+    let file = File::open(&path).unwrap();
+    let reader = BufReader::new(file);
+
+    let mut stmt = conn.prepare(
+        "INSERT OR IGNORE INTO events (ts, pwd, cmd, exit_code, duration)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+
+    // Fish history YAML-ish format:
+    //   - cmd: git status
+    //     when: 1712345678
+    let mut count = 0;
+    let mut current_cmd: Option<String> = None;
+    let mut current_ts: i64 = 0;
+
+    for line in reader.lines().flatten() {
+        if let Some(cmd) = line.strip_prefix("- cmd: ") {
+            if let Some(c) = current_cmd.take() {
+                if !should_filter_command(&c) {
+                    stmt.execute(rusqlite::params![current_ts, home.as_str(), sanitize_command(&c), 0, 0])?;
+                    count += 1;
+                }
+            }
+            current_cmd = Some(cmd.trim().to_string());
+            current_ts = 0;
+        } else if let Some(ts_str) = line.strip_prefix("  when: ").or_else(|| line.strip_prefix("   when: ")) {
+            if let Ok(ts) = ts_str.trim().parse::<i64>() {
+                current_ts = ts * 1000;
+            }
+        }
+    }
+    if let Some(c) = current_cmd {
+        if !should_filter_command(&c) {
+            stmt.execute(rusqlite::params![current_ts, home.as_str(), sanitize_command(&c), 0, 0])?;
+            count += 1;
+        }
+    }
+
+    Ok(count)
+}
+
+fn import_history(conn: &Connection) -> Result<usize, Box<dyn std::error::Error>> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let n = if shell.contains("zsh") {
+        import_zsh_history(conn)?
+    } else if shell.contains("bash") {
+        import_bash_history(conn)?
+    } else if shell.contains("fish") {
+        import_fish_history(conn)?
+    } else {
+        // Unknown shell: try all three
+        import_zsh_history(conn).unwrap_or(0)
+            + import_bash_history(conn).unwrap_or(0)
+            + import_fish_history(conn).unwrap_or(0)
+    };
+    Ok(n)
+}
+
+fn prune_events(conn: &Connection, days: i64) -> Result<usize, Box<dyn std::error::Error>> {
+    let cutoff =
+        (chrono::Local::now() - chrono::Duration::days(days)).timestamp_millis();
+    let deleted = conn.execute("DELETE FROM events WHERE ts < ?1", [cutoff])?;
+    Ok(deleted)
+}
+
+// ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn find_project_root(pwd: &str) -> Option<String> {
     let mut path = std::path::Path::new(pwd);
@@ -775,40 +1045,25 @@ fn find_project_root(pwd: &str) -> Option<String> {
     }
 }
 
-fn install_shell_integration_auto() -> Result<(), Box<dyn std::error::Error>> {
-    let shell = std::env::var("SHELL").unwrap_or_default();
-
-    if !shell.contains("zsh") {
-        println!("Only zsh is supported for now.");
-        return Ok(());
-    }
-
-    let config_dir = dirs::config_dir().unwrap().join("recap");
-    fs::create_dir_all(&config_dir)?;
-
-    let hooks_path = config_dir.join("hooks.zsh");
-    fs::write(&hooks_path, HOOKS_ZSH_CONTENT)?;
-    println!("✓ Hooks copied to {}", hooks_path.display());
-
-    let zshrc_path = dirs::home_dir().unwrap().join(".zshrc");
-    if !zshrc_path.exists() {
-        fs::write(&zshrc_path, "")?;
-    }
-
-    let existing_content = fs::read_to_string(&zshrc_path)?;
-    let source_line = "source ~/.config/recap/hooks.zsh";
-
-    if existing_content.contains(source_line) {
-        println!("✓ Already present in ~/.zshrc");
-    } else {
-        let mut file = fs::OpenOptions::new().append(true).open(&zshrc_path)?;
-        writeln!(&mut file, "\n{}", source_line)?;
-        println!("✓ Added to ~/.zshrc");
-        println!("→ Run: source ~/.zshrc");
-    }
-
-    Ok(())
+fn is_database_empty(conn: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+    Ok(count == 0)
 }
+
+fn print_first_run_message() {
+    println!("  Welcome to recap!");
+    println!();
+    println!("  To get started, run:");
+    println!("    recap --install");
+    println!();
+    println!("  Then import your existing shell history:");
+    println!("    recap --import");
+    println!();
+    println!("  recap will silently record your terminal activity.");
+    println!("  Run \"recap\" tomorrow morning to see your first summary.");
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = recap_dir();
@@ -822,23 +1077,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.get(1).map(|s| s.as_str()) {
         Some("--stats") => {
-            let events = load_week(&conn)?;
-            print_stats(&events);
+            let events = load_week_offset(&conn, 0)?;
+            print_stats(&events, 0);
         }
         Some("--import") => {
-            let n = import_zsh_history(&conn)?;
-            println!("✓ {} commands imported from ~/.zsh_history", n);
+            let n = import_history(&conn)?;
+            println!("✓ {} commands imported", n);
         }
-        Some("--tsv-write") => {
-            if args.len() >= 6 {
-                let cmd = &args[2];
-                let pwd = &args[3];
-                let exit_code: i32 = args[4].parse().unwrap_or(0);
-                let duration: i64 = args[5].parse().unwrap_or(0);
-                if let Err(e) = write_to_tsv(cmd, pwd, exit_code, duration) {
-                    eprintln!("Error writing to TSV: {}", e);
-                }
-            }
+        Some("--timeline") => {
+            let events = match args.get(2).map(|s| s.as_str()) {
+                Some("--today") => load_today(&conn)?,
+                Some("--date") => match args.get(3) {
+                    Some(s) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                        Ok(date) => load_date(&conn, date)?,
+                        Err(_) => {
+                            println!("Invalid date format. Expected YYYY-MM-DD.");
+                            return Ok(());
+                        }
+                    },
+                    None => {
+                        println!("Usage: recap --timeline --date <YYYY-MM-DD>");
+                        return Ok(());
+                    }
+                },
+                _ => load_yesterday(&conn)?,
+            };
+            print_timeline(&events);
         }
         Some("--today") => {
             let events = load_today(&conn)?;
@@ -848,10 +1112,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let events = load_yesterday(&conn)?;
             print_recap(&events);
         }
+        Some("--date") => match args.get(2) {
+            Some(s) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                Ok(date) => {
+                    let events = load_date(&conn, date)?;
+                    print_recap(&events);
+                }
+                Err(_) => println!("Invalid date format. Expected YYYY-MM-DD."),
+            },
+            None => println!("Usage: recap --date <YYYY-MM-DD>"),
+        },
         Some("--week") => {
             let weeks: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
             let events = load_week_offset(&conn, weeks)?;
-            print_stats(&events);
+            print_stats(&events, weeks);
         }
         Some("--search") => {
             if let Some(query) = args.get(2) {
@@ -868,6 +1142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("Usage: recap --project <name>");
             }
+        }
+        Some("--prune") => {
+            let days: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(90);
+            let deleted = prune_events(&conn, days)?;
+            println!("✓ Deleted {} events older than {} days", deleted, days);
         }
         Some("--install") => {
             install_shell_integration_auto()?;
