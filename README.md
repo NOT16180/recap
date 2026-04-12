@@ -33,6 +33,14 @@ never written to disk.
 **Requirements**: Rust (via [rustup](https://rustup.rs))
 
 ```bash
+cargo install shellcap
+recap --install
+recap --import
+```
+
+Or from source:
+
+```bash
 git clone https://github.com/NOT16180/recap
 cd recap
 cargo install --path .
@@ -47,15 +55,23 @@ recap --import
 
 ```
 recap                        Yesterday's activity (default)
+recap --yesterday            Yesterday's activity
 recap --today                Today so far
 recap --date <YYYY-MM-DD>    Activity for a specific date
+recap --timeline             Hour-by-hour timeline for yesterday
+recap --timeline --today     Hour-by-hour timeline for today
+recap --timeline --date X    Hour-by-hour timeline for a specific date
 recap --stats                This week's stats
 recap --week <n>             Stats for n weeks ago
+recap --streak               Current and longest activity streak
 recap --search <query>       Search command history
 recap --project <name>       Filter by project name
+recap --export [json|csv]    Export all events (default: json)
 recap --prune [days]         Delete events older than N days (default: 90)
 recap --import               Import from shell history
 recap --install              Set up shell integration
+recap --uninstall            Remove shell integration
+recap --version, -V          Show version
 recap --help                 Show help
 ```
 
@@ -96,7 +112,9 @@ Everything is stored locally:
 
 - `~/.local/share/recap/recap.db` — SQLite database
 - `~/.local/share/recap/events.tsv` — live buffer, flushed on each run
-- `~/.config/recap/hooks.zsh` (or `.bash`) — shell hooks installed by `--install`
+- `~/.config/recap/hooks.zsh` — zsh hooks installed by `--install`
+- `~/.config/recap/hooks.bash` — bash hooks installed by `--install`
+- `~/.config/fish/conf.d/recap.fish` — fish hooks installed by `--install`
 
 No data leaves your machine.
 

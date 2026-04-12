@@ -1,5 +1,6 @@
 use chrono::Datelike;
 use chrono::Timelike;
+use colored::Colorize;
 use dirs::data_dir;
 use rusqlite::{Connection, Result};
 use std::collections::HashMap;
@@ -7,6 +8,8 @@ use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::OnceLock;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const EDITORS: &[&str] = &["nvim", "vim", "nano", "hx", "helix", "emacs", "vi"];
 const VIEWERS: &[&str] = &["cat", "bat", "less", "more", "head", "tail", "fzf"];
@@ -219,7 +222,7 @@ fn flush_events(
     let mut count = 0;
     let tx = conn.unchecked_transaction()?;
 
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         let parts: Vec<&str> = line.splitn(5, '\t').collect();
         if parts.len() == 5 {
             let ts: i64 = parts[0].parse().unwrap_or(0);
@@ -424,7 +427,7 @@ fn print_recap(events: &[Event]) {
         .unwrap()
         .with_timezone(&chrono::Local)
         .format("%B %d");
-    println!("── {} ─────────────────────────────────────\n", date);
+    println!("{}", format!("── {} ─────────────────────────────────────\n", date).dimmed());
 
     let mut blocks: HashMap<(i64, &str), Vec<&Event>> = HashMap::new();
     for e in events {
@@ -475,26 +478,37 @@ fn print_recap(events: &[Event]) {
                 .to_string_lossy()
                 .to_string()
         });
+
+        let hour_str = format!("{:02}h", local_hour).cyan().to_string();
+        let dur_str = format!("({})", fmt_duration(duration)).dimmed().to_string();
+        let pwd_str = short_pwd.dimmed().to_string();
+
         match &project {
             Some(name) => print!(
-                "  {:02}h  {}  {}  ({})",
-                local_hour, name, short_pwd, fmt_duration(duration)
+                "  {}  {}  {}  {}",
+                hour_str,
+                name.green().bold(),
+                pwd_str,
+                dur_str
             ),
-            None => print!("  {:02}h  {}  ({})", local_hour, short_pwd, fmt_duration(duration)),
+            None => print!("  {}  {}  {}", hour_str, pwd_str, dur_str),
         }
         if errors > 0 {
-            print!("  [{} error{}]", errors, if errors > 1 { "s" } else { "" });
+            print!(
+                "  {}",
+                format!("[{} error{}]", errors, if errors > 1 { "s" } else { "" }).red()
+            );
         }
         println!();
 
         if !edited.is_empty() {
-            println!("    [edit]  {}", compact(&edited));
+            println!("    {}  {}", "[edit]".yellow(), compact(&edited));
         }
         if !viewed.is_empty() {
-            println!("    [view]  {}", compact(&viewed));
+            println!("    {}  {}", "[view]".blue(), compact(&viewed));
         }
         if !ran.is_empty() {
-            println!("    [run]   {}", compact(&ran));
+            println!("    {}   {}", "[run]".dimmed(), compact(&ran));
         }
         println!();
     }
@@ -506,9 +520,13 @@ fn print_search(events: &[Event], query: &str) {
         return;
     }
     println!(
-        "── search: {} ({} results) ─────────────────\n",
-        query,
-        events.len()
+        "{}",
+        format!(
+            "── search: {} ({} results) ─────────────────\n",
+            query,
+            events.len()
+        )
+        .dimmed()
     );
     let home = std::env::var("HOME").unwrap_or_default();
     for e in events {
@@ -517,8 +535,18 @@ fn print_search(events: &[Event], query: &str) {
             .with_timezone(&chrono::Local)
             .format("%b %d %H:%M");
         let short_pwd = e.pwd.replace(&home, "~");
-        let status = if e.exit_code != 0 { " [err]" } else { "" };
-        println!("  {}  {}  {}{}", date, short_pwd, e.cmd, status);
+        let status = if e.exit_code != 0 {
+            " [err]".red().to_string()
+        } else {
+            String::new()
+        };
+        println!(
+            "  {}  {}  {}{}",
+            date.to_string().dimmed(),
+            short_pwd.dimmed(),
+            e.cmd,
+            status
+        );
     }
     println!();
 }
@@ -539,7 +567,10 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
     } else {
         format!("{} week{} ago", weeks_ago, if weeks_ago == 1 { "" } else { "s" })
     };
-    println!("── recap stats: {} ─────────────────────────────\n", header_label);
+    println!(
+        "{}",
+        format!("── recap stats: {} ─────────────────────────────\n", header_label).dimmed()
+    );
 
     let mut by_day: HashMap<i32, i64> = HashMap::new();
     for e in events {
@@ -562,13 +593,18 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
         let hours = secs / 3600;
         let mins = (secs % 3600) / 60;
         let bar_len = (hours as usize * 2).min(12);
-        let bar = format!("{}{}", "█".repeat(bar_len), "░".repeat(12 - bar_len));
+        let filled = "█".repeat(bar_len).green().to_string();
+        let empty = "░".repeat(12 - bar_len).dimmed().to_string();
         let label = days[day.weekday().num_days_from_monday() as usize];
-        let today = if weeks_ago == 0 && i == 0 { "  ← today" } else { "" };
-        println!("  {}  {}  {:01}h{:02}{}", label, bar, hours, mins, today);
+        let today = if weeks_ago == 0 && i == 0 {
+            "  ← today".cyan().to_string()
+        } else {
+            String::new()
+        };
+        println!("  {}  {}{}  {:01}h{:02}{}", label, filled, empty, hours, mins, today);
     }
 
-    println!("\n  Top projects");
+    println!("\n  {}", "Top projects".bold());
     let mut by_project: HashMap<String, i64> = HashMap::new();
     for e in events {
         let name = find_project_root(&e.pwd)
@@ -590,11 +626,12 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
         let hours = secs / 3600;
         let mins = (secs % 3600) / 60;
         let bar_len = (*dur * 12 / max_proj) as usize;
-        let bar = format!("{}{}", "█".repeat(bar_len), "░".repeat(12 - bar_len));
-        println!("  {:<12}  {}  {:01}h{:02}", name, bar, hours, mins);
+        let filled = "█".repeat(bar_len).green().to_string();
+        let empty = "░".repeat(12 - bar_len).dimmed().to_string();
+        println!("  {:<12}  {}{}  {:01}h{:02}", name, filled, empty, hours, mins);
     }
 
-    println!("\n  Top commands");
+    println!("\n  {}", "Top commands".bold());
     let aliases = load_aliases();
     let mut by_cmd: HashMap<String, usize> = HashMap::new();
     for e in events {
@@ -607,8 +644,9 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
     cmd_sorted.sort_by(|a, b| b.1.cmp(a.1));
     for (cmd, count) in cmd_sorted.iter().take(5) {
         let bar_len = (*count * 12 / max_cmd).min(12);
-        let bar = format!("{}{}", "█".repeat(bar_len), "░".repeat(12 - bar_len));
-        println!("  {:<12}  {}  {}x", cmd, bar, count);
+        let filled = "█".repeat(bar_len).green().to_string();
+        let empty = "░".repeat(12 - bar_len).dimmed().to_string();
+        println!("  {:<12}  {}{}  {}x", cmd, filled, empty, count);
     }
 
     let mut by_hour: HashMap<u32, usize> = HashMap::new();
@@ -621,9 +659,8 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
     }
     if let Some((peak_hour, _)) = by_hour.iter().max_by_key(|(_, v)| *v) {
         println!(
-            "\n  Most active hour:  {:02}h – {:02}h",
-            peak_hour,
-            peak_hour + 1
+            "\n  Most active hour:  {}",
+            format!("{:02}h – {:02}h", peak_hour, peak_hour + 1).cyan()
         );
     }
 
@@ -641,7 +678,7 @@ fn print_stats(events: &[Event], weeks_ago: i64) {
                 .map(|(k, _)| k)
                 .unwrap_or_default()
         };
-        println!("  Errors:  {}  (mostly {})", errors, top_err);
+        println!("  Errors:  {}  (mostly {})", errors.to_string().red(), top_err);
     }
 
     println!();
@@ -657,7 +694,10 @@ fn print_timeline(events: &[Event]) {
         .unwrap()
         .with_timezone(&chrono::Local)
         .format("%B %d");
-    println!("── {} timeline ───────────────────────────────────────\n", date);
+    println!(
+        "{}",
+        format!("── {} timeline ───────────────────────────────────────\n", date).dimmed()
+    );
 
     let first_hour = chrono::DateTime::from_timestamp_millis(events.first().unwrap().ts)
         .unwrap()
@@ -700,8 +740,9 @@ fn print_timeline(events: &[Event]) {
         if let Some((active_ms, by_project)) = hours.get(&h) {
             let active_secs = active_ms / 1000;
             let mins = (active_secs / 60).min(60) as usize;
-            let filled = (mins * BAR_WIDTH / 60).min(BAR_WIDTH);
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled));
+            let filled_len = (mins * BAR_WIDTH / 60).min(BAR_WIDTH);
+            let filled = "█".repeat(filled_len).green().to_string();
+            let empty = "░".repeat(BAR_WIDTH - filled_len).dimmed().to_string();
 
             let top_project = by_project
                 .iter()
@@ -714,12 +755,167 @@ fn print_timeline(events: &[Event]) {
             } else {
                 format!("{}m", total_mins)
             };
-            println!("  {:02}  {}  {} ({})", h, bar, top_project, duration_str);
+            println!(
+                "  {:02}  {}{}  {} {}",
+                h,
+                filled,
+                empty,
+                top_project.green().bold(),
+                duration_str.dimmed()
+            );
         } else {
-            println!("  {:02}  {}  idle", h, "░".repeat(BAR_WIDTH));
+            println!(
+                "  {:02}  {}  {}",
+                h,
+                "░".repeat(BAR_WIDTH).dimmed(),
+                "idle".dimmed()
+            );
         }
     }
     println!();
+}
+
+fn print_streak(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    // Fetch all distinct days that have at least one event, most recent first.
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT CAST(ts / 86400000 AS INTEGER) as day
+         FROM events
+         ORDER BY day DESC",
+    )?;
+    let days: Vec<i64> = stmt
+        .query_map([], |row| row.get(0))?
+        .flatten()
+        .collect();
+
+    if days.is_empty() {
+        println!("No activity recorded yet.");
+        return Ok(());
+    }
+
+    let today_day = chrono::Local::now().timestamp_millis() / 86400000;
+
+    // Count consecutive days ending at today or yesterday.
+    let mut streak = 0i64;
+    let mut expected = if days[0] == today_day || days[0] == today_day - 1 {
+        days[0]
+    } else {
+        // Most recent activity is older — streak is broken.
+        let last_date = chrono::DateTime::from_timestamp_millis(days[0] * 86400000)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%B %d");
+        println!("  Current streak:  {}", "0 days".dimmed());
+        println!("  Last activity:   {}", last_date.to_string().dimmed());
+        println!();
+        return Ok(());
+    };
+
+    for day in &days {
+        if *day == expected {
+            streak += 1;
+            expected -= 1;
+        } else {
+            break;
+        }
+    }
+
+    // Longest streak ever
+    let mut longest = 0i64;
+    let mut current_run = 1i64;
+    for i in 1..days.len() {
+        if days[i] == days[i - 1] - 1 {
+            current_run += 1;
+            if current_run > longest {
+                longest = current_run;
+            }
+        } else {
+            current_run = 1;
+        }
+    }
+    if current_run > longest {
+        longest = current_run;
+    }
+    if streak > longest {
+        longest = streak;
+    }
+
+    let streak_str = format!("{} day{}", streak, if streak == 1 { "" } else { "s" });
+    let longest_str = format!("{} day{}", longest, if longest == 1 { "" } else { "s" });
+
+    println!("{}", "── streak ───────────────────────────────────────\n".dimmed());
+    println!("  Current streak:  {}", streak_str.green().bold());
+    println!("  Longest streak:  {}", longest_str.cyan());
+    println!("  Total days:      {}", days.len().to_string().dimmed());
+    println!();
+
+    Ok(())
+}
+
+fn export_json(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stmt = conn.prepare(
+        "SELECT ts, pwd, cmd, exit_code, duration FROM events ORDER BY ts ASC",
+    )?;
+    let events: Vec<Event> = stmt
+        .query_map([], |row| {
+            Ok(Event {
+                ts: row.get(0)?,
+                pwd: row.get(1)?,
+                cmd: row.get(2)?,
+                exit_code: row.get(3)?,
+                duration: row.get(4)?,
+            })
+        })?
+        .flatten()
+        .collect();
+
+    print!("[");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            print!(",");
+        }
+        println!();
+        println!("  {{");
+        println!("    \"ts\": {},", e.ts);
+        println!("    \"pwd\": \"{}\",", e.pwd.replace('"', "\\\""));
+        println!("    \"cmd\": \"{}\",", e.cmd.replace('\\', "\\\\").replace('"', "\\\""));
+        println!("    \"exit_code\": {},", e.exit_code);
+        println!("    \"duration\": {}", e.duration);
+        print!("  }}");
+    }
+    if !events.is_empty() {
+        println!();
+    }
+    println!("]");
+    Ok(())
+}
+
+fn export_csv(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stmt = conn.prepare(
+        "SELECT ts, pwd, cmd, exit_code, duration FROM events ORDER BY ts ASC",
+    )?;
+    let events: Vec<Event> = stmt
+        .query_map([], |row| {
+            Ok(Event {
+                ts: row.get(0)?,
+                pwd: row.get(1)?,
+                cmd: row.get(2)?,
+                exit_code: row.get(3)?,
+                duration: row.get(4)?,
+            })
+        })?
+        .flatten()
+        .collect();
+
+    println!("ts,pwd,cmd,exit_code,duration");
+    for e in &events {
+        let cmd_escaped = e.cmd.replace('"', "\"\"");
+        let pwd_escaped = e.pwd.replace('"', "\"\"");
+        println!(
+            "{},\"{}\",\"{}\",{},{}",
+            e.ts, pwd_escaped, cmd_escaped, e.exit_code, e.duration
+        );
+    }
+    Ok(())
 }
 
 fn print_help() {
@@ -735,11 +931,15 @@ fn print_help() {
     println!("  --timeline --date X    Hour-by-hour timeline for a specific date");
     println!("  --stats                Show this week's stats");
     println!("  --week <n>             Show stats for n weeks ago");
+    println!("  --streak               Show current and longest activity streak");
     println!("  --search <query>       Search command history");
     println!("  --project <name>       Filter by project");
-    println!("  --prune <days>         Delete events older than N days (default: 90)");
-    println!("  --import               Import from ~/.zsh_history");
+    println!("  --export [json|csv]    Export all events (default: json)");
+    println!("  --prune [days]         Delete events older than N days (default: 90)");
+    println!("  --import               Import from shell history (auto-detects zsh/bash/fish)");
     println!("  --install              Auto-setup shell integration (zsh, bash, fish)");
+    println!("  --uninstall            Remove shell integration");
+    println!("  --version, -V          Show version");
     println!("  --help, -h             Show this help");
 }
 
@@ -880,6 +1080,86 @@ fn install_fish() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn uninstall_shell_integration() -> Result<(), Box<dyn std::error::Error>> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+
+    if shell.contains("zsh") {
+        uninstall_zsh()
+    } else if shell.contains("bash") {
+        uninstall_bash()
+    } else if shell.contains("fish") {
+        uninstall_fish()
+    } else {
+        println!("Shell not recognised: {}", shell);
+        println!("Supported shells: zsh, bash, fish");
+        Ok(())
+    }
+}
+
+fn uninstall_zsh() -> Result<(), Box<dyn std::error::Error>> {
+    let hooks_path = dirs::config_dir().unwrap().join("recap/hooks.zsh");
+    if hooks_path.exists() {
+        fs::remove_file(&hooks_path)?;
+        println!("✓ Removed {}", hooks_path.display());
+    }
+    let zshrc = dirs::home_dir().unwrap().join(".zshrc");
+    if zshrc.exists() {
+        let content = fs::read_to_string(&zshrc)?;
+        let line = "source ~/.config/recap/hooks.zsh";
+        if content.contains(line) {
+            let cleaned = content
+                .lines()
+                .filter(|l| !l.trim().eq(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&zshrc, cleaned + "\n")?;
+            println!("✓ Removed from ~/.zshrc");
+            println!("→ Run: source ~/.zshrc");
+        } else {
+            println!("✓ Nothing to remove from ~/.zshrc");
+        }
+    }
+    Ok(())
+}
+
+fn uninstall_bash() -> Result<(), Box<dyn std::error::Error>> {
+    let hooks_path = dirs::config_dir().unwrap().join("recap/hooks.bash");
+    if hooks_path.exists() {
+        fs::remove_file(&hooks_path)?;
+        println!("✓ Removed {}", hooks_path.display());
+    }
+    let bashrc = dirs::home_dir().unwrap().join(".bashrc");
+    if bashrc.exists() {
+        let content = fs::read_to_string(&bashrc)?;
+        let line = "source ~/.config/recap/hooks.bash";
+        if content.contains(line) {
+            let cleaned = content
+                .lines()
+                .filter(|l| !l.trim().eq(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&bashrc, cleaned + "\n")?;
+            println!("✓ Removed from ~/.bashrc");
+            println!("→ Run: source ~/.bashrc");
+        } else {
+            println!("✓ Nothing to remove from ~/.bashrc");
+        }
+    }
+    Ok(())
+}
+
+fn uninstall_fish() -> Result<(), Box<dyn std::error::Error>> {
+    let hooks_path = dirs::config_dir().unwrap().join("fish/conf.d/recap.fish");
+    if hooks_path.exists() {
+        fs::remove_file(&hooks_path)?;
+        println!("✓ Removed {}", hooks_path.display());
+        println!("→ Restart fish to apply");
+    } else {
+        println!("✓ Nothing to remove");
+    }
+    Ok(())
+}
+
 // ── Import / prune ────────────────────────────────────────────────────────────
 
 fn import_zsh_history(conn: &Connection) -> Result<usize> {
@@ -899,7 +1179,7 @@ fn import_zsh_history(conn: &Connection) -> Result<usize> {
     )?;
 
     let mut count = 0;
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         if let Some(rest) = line.strip_prefix(": ") {
             let parts: Vec<&str> = rest.splitn(2, ';').collect();
             if parts.len() == 2 {
@@ -938,7 +1218,7 @@ fn import_bash_history(conn: &Connection) -> Result<usize> {
     // (set via HISTTIMEFORMAT). If absent, ts stays 0 for that entry.
     let mut pending_ts: i64 = 0;
 
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         if let Some(ts_str) = line.strip_prefix('#') {
             if let Ok(ts) = ts_str.trim().parse::<i64>() {
                 pending_ts = ts * 1000;
@@ -983,7 +1263,7 @@ fn import_fish_history(conn: &Connection) -> Result<usize> {
     let mut current_cmd: Option<String> = None;
     let mut current_ts: i64 = 0;
 
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         if let Some(cmd) = line.strip_prefix("- cmd: ") {
             if let Some(c) = current_cmd.take() {
                 if !should_filter_command(&c) {
@@ -1036,10 +1316,21 @@ fn prune_events(conn: &Connection, days: i64) -> Result<usize, Box<dyn std::erro
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn find_project_root(pwd: &str) -> Option<String> {
+    const PROJECT_MARKERS: &[&str] = &[
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "Makefile",
+        ".hg",
+    ];
     let mut path = std::path::Path::new(pwd);
     loop {
-        if path.join(".git").exists() {
-            return Some(path.to_string_lossy().to_string());
+        for marker in PROJECT_MARKERS {
+            if path.join(marker).exists() {
+                return Some(path.to_string_lossy().to_string());
+            }
         }
         path = path.parent()?;
     }
@@ -1051,16 +1342,148 @@ fn is_database_empty(conn: &Connection) -> Result<bool, Box<dyn std::error::Erro
 }
 
 fn print_first_run_message() {
-    println!("  Welcome to recap!");
+    println!("  {}", "Welcome to recap!".bold());
     println!();
     println!("  To get started, run:");
-    println!("    recap --install");
+    println!("    {}", "recap --install".cyan());
     println!();
     println!("  Then import your existing shell history:");
-    println!("    recap --import");
+    println!("    {}", "recap --import".cyan());
     println!();
     println!("  recap will silently record your terminal activity.");
     println!("  Run \"recap\" tomorrow morning to see your first summary.");
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // sanitize_command
+
+    #[test]
+    fn sanitize_password_flag() {
+        assert_eq!(
+            sanitize_command("mysql --password=secret123"),
+            "mysql --password=***"
+        );
+    }
+
+    #[test]
+    fn sanitize_token_flag() {
+        assert_eq!(
+            sanitize_command("curl --token=abc123"),
+            "curl --token=***"
+        );
+    }
+
+    #[test]
+    fn sanitize_curl_user() {
+        let out = sanitize_command("curl -u user:pass https://example.com");
+        assert!(out.contains("***"), "expected redaction, got: {}", out);
+    }
+
+    #[test]
+    fn sanitize_leaves_normal_command_unchanged() {
+        let cmd = "cargo build --release";
+        assert_eq!(sanitize_command(cmd), cmd);
+    }
+
+    // should_filter_command
+
+    #[test]
+    fn filter_passwd() {
+        assert!(should_filter_command("passwd"));
+    }
+
+    #[test]
+    fn filter_inline_token_env() {
+        assert!(should_filter_command(
+            "GITHUB_TOKEN=abc123 curl https://api.github.com"
+        ));
+    }
+
+    #[test]
+    fn filter_inline_secret_env() {
+        assert!(should_filter_command("SECRET_KEY=xyz cargo run"));
+    }
+
+    #[test]
+    fn filter_git_remote_with_credentials() {
+        assert!(should_filter_command(
+            "git remote set-url origin http://user:pass@github.com/repo"
+        ));
+    }
+
+    #[test]
+    fn no_filter_normal_command() {
+        assert!(!should_filter_command("git status"));
+        assert!(!should_filter_command("cargo test"));
+        assert!(!should_filter_command("ls -la"));
+    }
+
+    // classify
+
+    #[test]
+    fn classify_editor() {
+        let aliases = default_aliases();
+        assert_eq!(classify("nvim src/main.rs", &aliases), "edit");
+        assert_eq!(classify("vim Cargo.toml", &aliases), "edit");
+    }
+
+    #[test]
+    fn classify_viewer() {
+        let aliases = default_aliases();
+        assert_eq!(classify("cat README.md", &aliases), "view");
+        assert_eq!(classify("less src/main.rs", &aliases), "view");
+    }
+
+    #[test]
+    fn classify_run() {
+        let aliases = default_aliases();
+        assert_eq!(classify("cargo build", &aliases), "run");
+        assert_eq!(classify("git status", &aliases), "run");
+    }
+
+    #[test]
+    fn classify_alias_resolves_to_editor() {
+        let aliases = default_aliases();
+        assert_eq!(classify("nv src/main.rs", &aliases), "edit");
+    }
+
+    // compact
+
+    #[test]
+    fn compact_deduplicates_with_count() {
+        let cmds = vec!["git".into(), "git".into(), "cargo".into()];
+        let out = compact(&cmds);
+        assert!(out.contains("git ×2"), "got: {}", out);
+        assert!(out.contains("cargo"), "got: {}", out);
+    }
+
+    #[test]
+    fn compact_single_item() {
+        let cmds = vec!["cargo".into()];
+        assert_eq!(compact(&cmds), "cargo");
+    }
+
+    // fmt_duration
+
+    #[test]
+    fn fmt_duration_seconds() {
+        assert_eq!(fmt_duration(45), "45s");
+    }
+
+    #[test]
+    fn fmt_duration_minutes() {
+        assert_eq!(fmt_duration(90), "1m");
+    }
+
+    #[test]
+    fn fmt_duration_hours() {
+        assert_eq!(fmt_duration(3661), "1h01");
+    }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -1076,13 +1499,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
 
     match args.get(1).map(|s| s.as_str()) {
+        Some("--version") | Some("-V") => {
+            println!("recap {}", VERSION);
+        }
         Some("--stats") => {
             let events = load_week_offset(&conn, 0)?;
             print_stats(&events, 0);
         }
+        Some("--streak") => {
+            print_streak(&conn)?;
+        }
         Some("--import") => {
             let n = import_history(&conn)?;
             println!("✓ {} commands imported", n);
+        }
+        Some("--export") => {
+            let format = args.get(2).map(|s| s.as_str()).unwrap_or("json");
+            match format {
+                "csv" => export_csv(&conn)?,
+                _ => export_json(&conn)?,
+            }
         }
         Some("--timeline") => {
             let events = match args.get(2).map(|s| s.as_str()) {
@@ -1150,6 +1586,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--install") => {
             install_shell_integration_auto()?;
+        }
+        Some("--uninstall") => {
+            uninstall_shell_integration()?;
         }
         Some("--help") | Some("-h") => {
             print_help();

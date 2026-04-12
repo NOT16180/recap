@@ -1,12 +1,25 @@
 [package]
-name = "recap"
+name = "shellcap"
 version = "0.1.0"
 edition = "2021"
+description = "A passive terminal activity tracker that summarizes what you did yesterday"
+repository = "https://github.com/NOT16180/recap"
+homepage = "https://github.com/NOT16180/recap"
+license = "MIT"
+authors = ["Darren Chauvet (not1.618)"]
+readme = "README.md"
+keywords = ["terminal", "shell", "history", "productivity", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/", ".claude/"]
+
+[[bin]]
+name = "recap"
+path = "src/main.rs"
 
 [dependencies]
 rusqlite = { version = "0.39", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
 dirs = "6"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 toml = "0.8"
 regex = "1.10"
+colored = "2"
